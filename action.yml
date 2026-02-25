@@ -1,0 +1,73 @@
+name: "Container Image to ECR"
+description: "Build Dockerfile and push the image to an ECR Repo"
+
+inputs:
+  AWS_ROLE_ARN:
+    required: true
+    type: string
+    description: ARN of an aws role which this github repo has permission to assume.  This role should have the necessary permissions to deploy the ECR image.
+
+  AWS_REGION:
+    required: true
+    type: string
+    description: AWS region of the ECR repo (and possibly other resources?) e.g. us-east-1
+
+  AWS_ACCOUNT_ID:
+    required: true
+    type: string
+    description: 12 digit account number for the aws account to use
+
+  TAG:
+    required: true
+    type: string
+    description: Repository name with tag e.g. my-project:latest
+
+  CONTEXT:
+    default: .
+    type: string
+    description: Directory to use for the docker build context when building the container image
+
+  DOCKERFILE:
+    default: ./Dockerfile
+    type: string
+    description: Dockerfile to use to build the container image
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check out the repo
+      uses: actions/checkout@v4
+
+    - name: configure aws credentials
+      uses: aws-actions/configure-aws-credentials@v1.7.0
+      with:
+        role-to-assume: ${{ inputs.AWS_ROLE_ARN }}
+        role-session-name: Terraform_in_GitHub_to_AWS_via_FederatedOIDC
+        aws-region: ${{ inputs.AWS_REGION }}
+
+    - name: Sts GetCallerIdentity
+      shell: bash
+      run: |
+        aws sts get-caller-identity
+
+    - name: Resolve ECR Credentials
+      shell: bash
+      run: |
+        AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+        echo ECR_HOST=$AWS_ACCOUNT_ID.dkr.ecr.${{inputs.AWS_REGION}}.amazonaws.com >> $GITHUB_ENV;
+        ECR_PASS=$(aws ecr get-login-password --region ${{inputs.AWS_REGION}})
+        echo "::add-mask::$ECR_PASS"
+        echo ECR_PASS=$ECR_PASS >> $GITHUB_ENV;
+
+    - name: Login to ECR
+      shell: bash
+      run: |
+        docker login --username AWS --password="${{env.ECR_PASS}}" "${{env.ECR_HOST}}"
+
+    - name: Build and push Docker image
+      uses: docker/build-push-action@3b5e8027fcad23fda98b2e3ac259d8d67585f671
+      with:
+        context: ${{inputs.CONTEXT}}
+        file: ${{inputs.DOCKERFILE}}
+        push: true
+        tags: ${{env.ECR_HOST}}/${{inputs.TAG}}
