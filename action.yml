@@ -17,10 +17,20 @@ inputs:
     type: string
     description: 12 digit account number for the aws account to use
 
-  TAG:
+  ECR_REPOSITORY:
     required: true
     type: string
-    description: Repository name with tag e.g. my-project:latest
+    description: Name of the ECR repository to push to, without the registry host or tag e.g. my-project
+
+  TAGS:
+    default: latest
+    type: string
+    description: One or more tags to apply to the image, separated by newlines or commas e.g. "latest,v1.2.3"
+
+  TEST_COMMAND:
+    default: ""
+    type: string
+    description: Optional shell command to run against the built image before it is pushed. If it fails, nothing is pushed. The image is available to the command as $IMAGE (the first tag, fully qualified) and every tag is listed in $IMAGE_TAGS (one per line).
 
   CONTEXT:
     default: .
@@ -39,7 +49,7 @@ runs:
       uses: actions/checkout@v4
 
     - name: configure aws credentials
-      uses: aws-actions/configure-aws-credentials@v1.7.0
+      uses: aws-actions/configure-aws-credentials@v4
       with:
         role-to-assume: ${{ inputs.AWS_ROLE_ARN }}
         role-session-name: Terraform_in_GitHub_to_AWS_via_FederatedOIDC
@@ -64,10 +74,56 @@ runs:
       run: |
         docker login --username AWS --password="${{env.ECR_PASS}}" "${{env.ECR_HOST}}"
 
-    - name: Build and push Docker image
+    - name: Resolve image tags
+      id: tags
+      shell: bash
+      env:
+        ECR_REPOSITORY: ${{ inputs.ECR_REPOSITORY }}
+        TAGS: ${{ inputs.TAGS }}
+      run: |
+        IMAGES=""
+        while IFS= read -r tag; do
+          tag=$(echo "$tag" | xargs)
+          [ -z "$tag" ] && continue
+          IMAGES+="${ECR_HOST}/${ECR_REPOSITORY}:${tag}"$'\n'
+        done < <(echo "$TAGS" | tr ',' '\n')
+
+        if [ -z "$IMAGES" ]; then
+          echo "::error::TAGS must contain at least one tag"
+          exit 1
+        fi
+
+        {
+          echo "images<<EOF"
+          printf '%s' "$IMAGES"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Build Docker image
       uses: docker/build-push-action@3b5e8027fcad23fda98b2e3ac259d8d67585f671
       with:
         context: ${{inputs.CONTEXT}}
         file: ${{inputs.DOCKERFILE}}
-        push: true
-        tags: ${{env.ECR_HOST}}/${{inputs.TAG}}
+        load: true
+        push: false
+        tags: ${{ steps.tags.outputs.images }}
+
+    - name: Test Docker image
+      if: ${{ inputs.TEST_COMMAND != '' }}
+      shell: bash
+      env:
+        IMAGE_TAGS: ${{ steps.tags.outputs.images }}
+        TEST_COMMAND: ${{ inputs.TEST_COMMAND }}
+      run: |
+        export IMAGE=$(echo "$IMAGE_TAGS" | head -n 1)
+        bash -e -c "$TEST_COMMAND"
+
+    - name: Push Docker image
+      shell: bash
+      env:
+        IMAGE_TAGS: ${{ steps.tags.outputs.images }}
+      run: |
+        while IFS= read -r image; do
+          [ -z "$image" ] && continue
+          docker push "$image"
+        done <<< "$IMAGE_TAGS"
